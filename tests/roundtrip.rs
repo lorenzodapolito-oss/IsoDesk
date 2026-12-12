@@ -61,7 +61,15 @@ fn read(bytes: Vec<u8>, use_joliet: bool) -> isodesk::iso::read::Parsed {
     ));
     std::fs::write(&path, &bytes).unwrap();
     let mut c = Cursor::new(bytes);
-    parse(&mut c, Arc::new(path), ReadOptions { use_joliet }).unwrap()
+    parse(
+        &mut c,
+        Arc::new(path),
+        ReadOptions {
+            use_joliet,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 fn content_of(f: &File) -> Vec<u8> {
@@ -70,6 +78,7 @@ fn content_of(f: &File) -> Vec<u8> {
             let all = std::fs::read(path.as_path()).unwrap();
             all[*offset as usize..(*offset + *len) as usize].to_vec()
         }
+        Content::Multi { .. } => panic!("non atteso"),
         Content::Bytes(b) => b.to_vec(),
         Content::Disk(p) => std::fs::read(p.as_path()).unwrap(),
     }
@@ -207,11 +216,17 @@ fn stopping_the_write_returns_cancelled() {
 }
 
 #[test]
-fn a_file_over_4_gib_is_refused_without_writing_it() {
+fn a_file_over_4_gib_is_planned_as_several_extents() {
     let mut img = sample();
     let mut big = file("enorme.bin", b"");
     big.size = 5 << 30;
     img.root.put_file(big).unwrap();
+    let n = estimate_size(&img, Options::default()).unwrap();
+    assert!(n > (5 << 30) && n < (5 << 30) + (4 << 20), "{n}");
+    // Oltre il limite di sicurezza si rifiuta.
+    let mut huge = file("immenso.bin", b"");
+    huge.size = 1 << 44;
+    img.root.put_file(huge).unwrap();
     assert!(estimate_size(&img, Options::default()).is_err());
 }
 
@@ -284,7 +299,10 @@ fn damaged_images_never_panic() {
             let _ = parse(
                 &mut c,
                 Arc::new(PathBuf::from("x.iso")),
-                ReadOptions { use_joliet: joliet },
+                ReadOptions {
+                    use_joliet: joliet,
+                    ..Default::default()
+                },
             );
         }
     }
@@ -323,7 +341,10 @@ fn a_directory_that_points_to_itself_does_not_loop() {
     let p = parse(
         &mut c,
         Arc::new(PathBuf::from("x.iso")),
-        ReadOptions { use_joliet: false },
+        ReadOptions {
+            use_joliet: false,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(!p.notes.is_empty());

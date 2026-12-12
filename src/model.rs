@@ -26,7 +26,16 @@ pub enum Content {
         offset: u64,
         len: u64,
     },
+    /// Più intervalli dell'immagine aperta, da leggere in sequenza (file frammentati di UDF).
+    /// Un intervallo con `offset == HOLE` è fatto di zeri.
+    Multi {
+        path: Arc<PathBuf>,
+        parts: Arc<Vec<(u64, u64)>>,
+    },
 }
+
+/// Segna un intervallo vuoto (zeri) dentro `Content::Multi`.
+pub const HOLE: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
 pub struct File {

@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{from_civil, le16, le32, SECTOR};
+use super::{from_civil, le16, le32, udf, SECTOR};
 use crate::error::{Error, Result};
 use crate::model::{
     join_path, BootEntry, BootImage, Content, Dir, File, Image, MAX_DEPTH, MAX_ENTRIES,
@@ -21,11 +21,16 @@ const MAX_DESCRIPTORS: u64 = 64;
 pub struct ReadOptions {
     /// Usa l'albero Joliet se presente (nomi lunghi e Unicode).
     pub use_joliet: bool,
+    /// Legge anche il volume UDF (immagini di Windows e DVD) e lo preferisce se ha più file.
+    pub use_udf: bool,
 }
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        ReadOptions { use_joliet: true }
+        ReadOptions {
+            use_joliet: true,
+            use_udf: true,
+        }
     }
 }
 
@@ -35,6 +40,16 @@ pub struct Parsed {
     /// Avvisi (voci saltate, file troncati…).
     pub notes: Vec<String>,
     pub used_joliet: bool,
+    pub used_udf: bool,
+}
+
+struct IsoPart {
+    label: String,
+    root: Dir,
+    file_at: HashMap<u64, String>,
+    boot_cat: Option<u64>,
+    notes: Vec<String>,
+    used_joliet: bool,
 }
 
 pub fn open(path: &Path, opts: ReadOptions) -> Result<Parsed> {
@@ -69,7 +84,7 @@ fn date_of(rec: &[u8]) -> i64 {
     local - off * 900
 }
 
-fn clean_name(raw: &str) -> Option<String> {
+pub(crate) fn clean_name(raw: &str) -> Option<String> {
     let s: String = raw
         .chars()
         .map(|c| {
@@ -225,6 +240,9 @@ fn parse_records(data: &[u8], joliet: bool, notes: &mut Vec<String>) -> Vec<Entr
                 continue;
             }
             notes.push(format!("«{pn}»: file in più parti non contigue, saltato"));
+            if pn == name {
+                continue;
+            }
         }
         if flags & 0x80 != 0 {
             pending = Some((name, lba, len, mtime));
@@ -244,8 +262,12 @@ fn parse_records(data: &[u8], joliet: bool, notes: &mut Vec<String>) -> Vec<Entr
     out
 }
 
-pub fn parse<R: Read + Seek>(r: &mut R, source: Arc<PathBuf>, opts: ReadOptions) -> Result<Parsed> {
-    let total = r.seek(SeekFrom::End(0))?;
+fn parse_iso<R: Read + Seek>(
+    r: &mut R,
+    total: u64,
+    source: &Arc<PathBuf>,
+    opts: ReadOptions,
+) -> Result<IsoPart> {
     let not_iso = || Error::msg("Il file non è un'immagine ISO 9660 valida");
     if total < 17 * SECTOR {
         return Err(not_iso());
@@ -376,7 +398,7 @@ pub fn parse<R: Read + Seek>(r: &mut R, source: Arc<PathBuf>, opts: ReadOptions)
                     size,
                     mtime: e.mtime,
                     content: Content::Image {
-                        path: Arc::clone(&source),
+                        path: Arc::clone(source),
                         offset: e.lba.saturating_mul(SECTOR),
                         len: size,
                     },
@@ -388,21 +410,89 @@ pub fn parse<R: Read + Seek>(r: &mut R, source: Arc<PathBuf>, opts: ReadOptions)
         }
     }
     root.sort();
+    Ok(IsoPart {
+        label,
+        root,
+        file_at,
+        boot_cat,
+        notes,
+        used_joliet,
+    })
+}
 
+pub fn parse<R: Read + Seek>(r: &mut R, source: Arc<PathBuf>, opts: ReadOptions) -> Result<Parsed> {
+    let total = r.seek(SeekFrom::End(0))?;
+    let iso = parse_iso(r, total, &source, opts);
+    let mut udf_notes: Vec<String> = Vec::new();
+    let udf = if opts.use_udf {
+        udf::read(r, total, &source, &mut udf_notes)
+    } else {
+        Ok(None)
+    };
+    let (mut part, mut used_udf) = match (iso, udf) {
+        (Ok(p), Ok(Some(u))) => {
+            // Windows e DVD: l'albero ISO è spesso solo un segnaposto, il contenuto è in UDF.
+            if u.root.counts().0 > p.root.counts().0 {
+                let label = if u.label.is_empty() { p.label } else { u.label };
+                (
+                    IsoPart {
+                        label,
+                        root: u.root,
+                        file_at: u.file_at,
+                        boot_cat: p.boot_cat,
+                        notes: p.notes,
+                        used_joliet: false,
+                    },
+                    true,
+                )
+            } else {
+                (p, false)
+            }
+        }
+        (Ok(p), Ok(None)) => (p, false),
+        (Ok(mut p), Err(u)) => {
+            p.notes.push(format!("Volume UDF non letto: {u}"));
+            (p, false)
+        }
+        (Err(_), Ok(Some(u))) => (
+            IsoPart {
+                label: u.label,
+                root: u.root,
+                file_at: u.file_at,
+                boot_cat: None,
+                notes: Vec::new(),
+                used_joliet: false,
+            },
+            true,
+        ),
+        (Err(e), Ok(None)) => return Err(e),
+        (Err(e), Err(u)) => {
+            return Err(Error::msg(format!("{e} (UDF: {u})")));
+        }
+    };
+    part.notes.extend(udf_notes);
+    if used_udf && part.root.counts().0 == 0 {
+        used_udf = false;
+    }
     let mut boot: Vec<BootEntry> = Vec::new();
-    if let Some(cat) = boot_cat {
+    if let Some(cat) = part.boot_cat {
         match cat.checked_mul(SECTOR).filter(|s| s + SECTOR <= total) {
             Some(at) => {
                 let c = read_at(r, at, 2048)?;
-                boot = parse_catalog(&c, &file_at, &source, total, &mut notes);
+                boot = parse_catalog(&c, &part.file_at, &source, total, &mut part.notes);
             }
-            None => notes.push("Catalogo di avvio non leggibile".into()),
+            None => part.notes.push("Catalogo di avvio non leggibile".into()),
         }
     }
     Ok(Parsed {
-        image: Image { label, root, boot },
-        notes,
-        used_joliet,
+        image: Image {
+            label: part.label,
+            root: part.root,
+            boot,
+        },
+        notes: part.notes,
+        used_joliet: part.used_joliet,
+        used_udf,
     })
 }
 
@@ -476,6 +566,25 @@ mod tests {
         assert_eq!(rock_ridge_name(&[b'N', b'M', 200, 1, 0]), None);
         assert_eq!(rock_ridge_name(&[b'N', b'M', 0, 1, 0]), None);
         assert_eq!(rock_ridge_name(&[]), None);
+    }
+
+    #[test]
+    fn contiguous_extents_of_a_big_file_are_merged() {
+        use crate::iso::write::record;
+        const EXT: u64 = 0xFFFF_F800;
+        let mut data = Vec::new();
+        data.extend(record(100, EXT, 0, 0x80, b"BIG.BIN;1"));
+        data.extend(record(100 + EXT / SECTOR, 5000, 0, 0, b"BIG.BIN;1"));
+        // Un file con la stessa parte iniziale ma non attiguo non va unito.
+        data.extend(record(10, EXT, 0, 0x80, b"BAD.BIN;1"));
+        data.extend(record(5, 100, 0, 0, b"BAD.BIN;1"));
+        let mut notes = Vec::new();
+        let e = parse_records(&data, false, &mut notes);
+        assert_eq!(e.len(), 1, "{notes:?}");
+        assert_eq!(e[0].name, "BIG.BIN");
+        assert_eq!(e[0].len, EXT + 5000);
+        assert_eq!(e[0].lba, 100);
+        assert!(!notes.is_empty());
     }
 
     #[test]

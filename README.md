@@ -3,7 +3,7 @@
 Clone di UltraISO in Rust (interfaccia egui, tutta in italiano, colori pastello). Crea, apre, modifica ed estrae immagini **ISO 9660** con nomi lunghi **Joliet** e avvio **El Torito**.
 
 ## Cosa fa
-- **Apri** `.iso` / `.img` / `.bin` (a 2048 byte per settore): legge ISO 9660, Joliet e i nomi Rock Ridge (Linux).
+- **Apri** `.iso` / `.img` / `.bin` (a 2048 byte per settore): legge ISO 9660, Joliet, i nomi Rock Ridge (Linux) e **UDF** (immagini di Windows e DVD, dove l'albero ISO mostra solo un «README.TXT»).
 - **Nuova immagine**, **Aggiungi file / cartella / contenuto di una cartella** (anche trascinandoli nella finestra), **Nuova cartella**, **Rinomina**, **Elimina**.
 - **Salva** e **Salva con nome**: scrive ISO 9660 + Joliet, passando da un file temporaneo (un errore o «Ferma» non rovinano l'immagine aperta), poi rilegge il risultato.
 - **Estrai selezione** e **Estrai tutto** con barra di avanzamento e pulsante Ferma; i nomi sono resi sicuri per Windows.
@@ -12,7 +12,7 @@ Clone di UltraISO in Rust (interfaccia egui, tutta in italiano, colori pastello)
 - Colonne ordinabili, selezione multipla (Ctrl, Maiusc), scorciatoie (Ctrl+N/O/S/A, F2, Canc, Backspace).
 
 ## Limiti dichiarati
-- Un singolo file non può superare i 4 GiB (limite di ISO 9660 senza estensioni multiple).
+- I file sopra i 4 GiB (come `install.wim`) si leggono e si estraggono; salvando si scrivono in più blocchi ISO 9660 (livello 3), ma non ho potuto provare che Windows Setup li accetti. Le immagini UDF si salvano come ISO 9660 + Joliet, non come UDF.
 - Non masterizza dischi e non converte NRG/BIN-CUE/MDF.
 - Le ISO «ibride» di Linux (avvio da chiavetta USB) perdono la parte ibrida quando si salvano: l'avvio da CD/DVD e da macchina virtuale resta.
 - I collegamenti simbolici vengono saltati quando si aggiunge una cartella.

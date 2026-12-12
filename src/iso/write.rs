@@ -5,10 +5,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use super::names;
 use super::{civil, put16_both, put32_both, put_bytes, sectors_for, SECTOR};
 use crate::error::{Error, Result};
-use crate::model::{BootEntry, BootImage, Content, Dir, Image, MAX_DEPTH, MAX_ENTRIES};
+use crate::model::{BootEntry, BootImage, Content, Dir, Image, HOLE, MAX_DEPTH, MAX_ENTRIES};
 
 const SEC: usize = 2048;
-const MAX_FILE: u64 = 0xFFFF_FFFF;
+/// Dimensione massima di un blocco (extent) di un file: multiplo di 2048 sotto i 4 GiB.
+const MAX_EXTENT: u64 = 0xFFFF_F800;
+/// Limite di sicurezza per un solo file (8 TiB).
+const MAX_FILE: u64 = 1 << 43;
 const MAX_DIRS: usize = 65_535;
 const MAX_BOOT: usize = 31;
 
@@ -62,7 +65,7 @@ fn flatten(root: &Dir) -> Result<(Vec<FlatDir>, Vec<FlatFile>)> {
             }
             if f.size > MAX_FILE {
                 return Err(Error::msg(format!(
-                    "«{}» supera i 4 GiB: ISO 9660 non può contenerlo",
+                    "«{}» è troppo grande per un'immagine ISO",
                     f.name
                 )));
             }
@@ -127,6 +130,11 @@ struct Tree {
     pt_size: u64,
     pt_l: u64,
     pt_m: u64,
+}
+
+/// Quanti record di cartella servono per un file (uno ogni blocco da meno di 4 GiB).
+fn n_extents(size: u64) -> u64 {
+    size.div_ceil(MAX_EXTENT).max(1)
 }
 
 fn rec_len(id_len: usize) -> usize {
@@ -210,7 +218,17 @@ fn build_tree(dirs: &[FlatDir], files: &[FlatFile], joliet: bool) -> Tree {
         .map(|i| {
             let own = children
                 .get(i)
-                .map(|c| c.iter().map(|x| rec_len(x.id.len())).collect::<Vec<_>>())
+                .map(|c| {
+                    c.iter()
+                        .flat_map(|x| {
+                            let n = x
+                                .file
+                                .and_then(|fi| files.get(fi))
+                                .map_or(1, |f| usize::try_from(n_extents(f.size)).unwrap_or(1));
+                            std::iter::repeat_n(rec_len(x.id.len()), n)
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             packed_size([34usize, 34].into_iter().chain(own))
         })
@@ -369,14 +387,14 @@ fn date17(t: i64) -> [u8; 17] {
     out
 }
 
-fn record(lba: u64, size: u64, mtime: i64, is_dir: bool, id: &[u8]) -> Vec<u8> {
+pub(crate) fn record(lba: u64, size: u64, mtime: i64, flags: u8, id: &[u8]) -> Vec<u8> {
     let len = rec_len(id.len());
     let mut r = vec![0u8; len];
     r[0] = u8::try_from(len).unwrap_or(0);
     put32_both(&mut r, 2, u32::try_from(lba).unwrap_or(0));
     put32_both(&mut r, 10, u32::try_from(size).unwrap_or(0));
     put_bytes(&mut r, 18, &date7(mtime));
-    r[25] = if is_dir { 2 } else { 0 };
+    r[25] = flags;
     put16_both(&mut r, 28, 1);
     r[32] = u8::try_from(id.len()).unwrap_or(0);
     put_bytes(&mut r, 33, id);
@@ -444,7 +462,7 @@ fn volume_descriptor(
         t.dir_lba.first().copied().unwrap_or(0),
         t.dir_size.first().copied().unwrap_or(SECTOR),
         dirs.first().map_or(now, |d| d.mtime),
-        true,
+        2,
         &[0],
     );
     put_bytes(&mut b, 156, &root);
@@ -553,14 +571,14 @@ fn fill_tree(meta: &mut [u8], t: &Tree, l: &Layout, now: i64) {
                 t.dir_lba.get(i).copied().unwrap_or(0),
                 t.dir_size.get(i).copied().unwrap_or(SECTOR),
                 me.map_or(now, |d| d.mtime),
-                true,
+                2,
                 &[0],
             ),
             record(
                 t.dir_lba.get(parent).copied().unwrap_or(0),
                 t.dir_size.get(parent).copied().unwrap_or(SECTOR),
                 par.map_or(now, |d| d.mtime),
-                true,
+                2,
                 &[1],
             ),
         ];
@@ -571,12 +589,18 @@ fn fill_tree(meta: &mut [u8], t: &Tree, l: &Layout, now: i64) {
                         t.dir_lba.get(di).copied().unwrap_or(0),
                         t.dir_size.get(di).copied().unwrap_or(SECTOR),
                         l.dirs.get(di).map_or(now, |d| d.mtime),
-                        true,
+                        2,
                         &c.id,
                     ));
                 } else if let Some(fi) = c.file {
                     if let Some(f) = l.files.get(fi) {
-                        recs.push(record(f.lba, f.size, f.mtime, false, &c.id));
+                        let n = n_extents(f.size);
+                        for k in 0..n {
+                            let start = k * MAX_EXTENT;
+                            let len = f.size.saturating_sub(start).min(MAX_EXTENT);
+                            let flags = if k + 1 < n { 0x80 } else { 0 };
+                            recs.push(record(f.lba + start / SECTOR, len, f.mtime, flags, &c.id));
+                        }
                     }
                 }
             }
@@ -595,58 +619,63 @@ pub(crate) fn copy_content(
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<()> {
     let changed = || Error::msg(format!("«{name}» è cambiato o non è più leggibile"));
-    let mut remaining = size;
-    match c {
+    let (path, parts): (&std::path::Path, Vec<(u64, u64)>) = match c {
         Content::Bytes(b) => {
-            let n = usize::try_from(size).unwrap_or(usize::MAX).min(b.len());
-            if (n as u64) < size {
-                return Err(changed());
-            }
-            out.write_all(&b[..n])?;
+            let n = usize::try_from(size).unwrap_or(usize::MAX);
+            let data = b.get(..n).ok_or_else(changed)?;
+            out.write_all(data)?;
             *done += size;
             if !progress(*done, total) {
                 return Err(Error::Cancelled);
             }
+            return Ok(());
         }
-        Content::Disk(_) | Content::Image { .. } => {
-            let (mut f, limit) = match c {
-                Content::Disk(p) => (
-                    std::fs::File::open(p.as_path()).map_err(|_| changed())?,
-                    size,
-                ),
-                Content::Image { path, offset, len } => {
-                    let mut f = std::fs::File::open(path.as_path()).map_err(|_| changed())?;
-                    f.seek(SeekFrom::Start(*offset)).map_err(|_| changed())?;
-                    (f, (*len).min(size))
-                }
-                Content::Bytes(_) => return Ok(()),
-            };
-            let mut buf = vec![0u8; 1 << 20];
-            let mut left = limit;
-            while left > 0 {
-                let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        Content::Disk(p) => (p.as_path(), vec![(0, size)]),
+        Content::Image { path, offset, len } => (path.as_path(), vec![(*offset, *len)]),
+        Content::Multi { path, parts } => (path.as_path(), parts.as_ref().clone()),
+    };
+    let mut file: Option<std::fs::File> = None;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut left = size;
+    for (offset, len) in parts {
+        let mut part_left = len.min(left);
+        left -= part_left;
+        if offset == HOLE {
+            buf.fill(0);
+        } else {
+            if file.is_none() {
+                file = Some(std::fs::File::open(path).map_err(|_| changed())?);
+            }
+            if let Some(f) = file.as_mut() {
+                f.seek(SeekFrom::Start(offset)).map_err(|_| changed())?;
+            }
+        }
+        while part_left > 0 {
+            let want = usize::try_from(part_left.min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = if offset == HOLE {
+                want
+            } else {
+                let f = file.as_mut().ok_or_else(changed)?;
                 let n = f.read(&mut buf[..want]).map_err(|_| changed())?;
                 if n == 0 {
                     return Err(changed());
                 }
-                out.write_all(&buf[..n])?;
-                left -= n as u64;
-                *done += n as u64;
-                if !progress(*done, total) {
-                    return Err(Error::Cancelled);
-                }
+                n
+            };
+            out.write_all(&buf[..n])?;
+            part_left -= n as u64;
+            *done += n as u64;
+            if !progress(*done, total) {
+                return Err(Error::Cancelled);
             }
-            remaining -= limit;
         }
     }
-    if remaining > 0 && !matches!(c, Content::Bytes(_)) {
-        // Un intervallo più corto del dichiarato: si completa con zeri.
-        let zeros = vec![0u8; 1 << 16];
-        while remaining > 0 {
-            let n = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(zeros.len());
-            out.write_all(&zeros[..n])?;
-            remaining -= n as u64;
-        }
+    // Un intervallo più corto del dichiarato: si completa con zeri.
+    let zeros = vec![0u8; 1 << 16];
+    while left > 0 {
+        let n = usize::try_from(left.min(zeros.len() as u64)).unwrap_or(zeros.len());
+        out.write_all(&zeros[..n])?;
+        left -= n as u64;
     }
     Ok(())
 }

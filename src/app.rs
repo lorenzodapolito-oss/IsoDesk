@@ -456,8 +456,13 @@ impl App {
     pub fn open_path(&mut self, path: &Path) {
         match read::open(path, ReadOptions::default()) {
             Ok(p) => {
+                let udf = p.used_udf;
                 self.adopt(p, path.to_path_buf());
                 self.status = format!("Aperta: {}", path.display());
+                if udf {
+                    self.status
+                        .push_str(" (volume UDF: salvando diventa ISO 9660 + Joliet)");
+                }
             }
             Err(e) => self.info("Impossibile aprire", format!("{}\n\n{e}", path.display())),
         }
